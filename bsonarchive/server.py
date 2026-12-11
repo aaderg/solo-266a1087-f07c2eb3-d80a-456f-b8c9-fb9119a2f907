@@ -28,7 +28,19 @@ from urllib.parse import parse_qs, urlsplit
 from . import config
 from .bson import (BSONError, SUPPORTED_TYPES, TYPE_NAMES,
                    validate_stream)
-from .store import Store, StoreError, TicketConflict
+from .opmsg import (
+    COMMAND_DELETE,
+    COMMAND_INSERT,
+    SEQUENCE_DELETES,
+    SEQUENCE_DOCUMENTS,
+    FrameEmitter,
+    OpmsgError,
+    build_opmsg_frame,
+    delete_descriptor,
+    frame_wire_length,
+    parse_opmsg_file,
+)
+from .store import Store, StoreError, TicketConflict, OpmsgExport
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SAMPLES_DIR = REPO_ROOT / "samples"
@@ -90,10 +102,33 @@ curl -s -X POST http://{host}:{port}/api/v1/delete \\
 # 压实并回收（同步完成后返回最新统计）
 curl -s -X POST http://{host}:{port}/api/v1/compact | python3 -m json.tool
 
-# 畸形样本（整批拒收，返回 reason + offset，原态不变）
+# OP_MSG(2013)：POST 拼接帧（flags 仅位 0；置位时验 CRC-32C）
+#   insert：type-0 {{insert:"coll"}} + type-1 序列 id="documents"
+#   delete：type-0 {{delete:"coll"}} + type-1 序列 id="deletes"
+#           条目为 {{"_id":"x"}} 或 {{"q":{{"_id":"x"}},"limit":1}}
+python3 - <<'PY'
+import sys; sys.path.insert(0, ".")
+from bsonarchive.opmsg import build_opmsg_frame, delete_descriptor
+from bsonarchive.bson import encode_document
+f = build_opmsg_frame("insert", "documents",
+      [encode_document([("_id","demo-1"), ("v", 1)])], checksum=True)
+open("/tmp/opmsg-demo.opmsg","wb").write(f)
+PY
+curl -s -X POST http://{host}:{port}/api/v1/opmsg -H 'X-Request-Id: op-demo' \\
+  --data-binary @/tmp/opmsg-demo.opmsg | python3 -m json.tool
+
+# GET /opmsg：无 since 按 _id 升序导全量带 CRC 帧；?since=N 导变动终态
+curl -s -D - -o /tmp/opmsg-full.opmsg http://{host}:{port}/api/v1/opmsg
+curl -s -o /tmp/opmsg-changes.opmsg 'http://{host}:{port}/api/v1/opmsg?since=0'
+
+# 畸形样本（整批拒收，返回 reason + frame(0 起) + offset(0 起)，原态不变）
 for f in samples/malformed/*.bson; do
   echo "== $f"; curl -s -X POST http://{host}:{port}/api/v1/bson \\
-    -H 'X-Request-Id: bad-$(basename $f)' --data-binary @"$f"; echo
+    -H 'X-Request-Id: bad-bson-$(basename $f)' --data-binary @"$f"; echo
+done
+for f in samples/opmsg/malformed/*.opmsg; do
+  echo "== $f"; curl -s -X POST http://{host}:{port}/api/v1/opmsg \\
+    -H 'X-Request-Id: bad-opmsg-$(basename $f)' --data-binary @"$f"; echo
 done</pre>
 
 <h2>主要端点（均提供 /api/v1 与无版本前缀别名）</h2>
@@ -104,6 +139,8 @@ done</pre>
 <tr><td>GET</td><td><code>/api/v1/stats</code></td><td>version / documents / live_bytes / volume_bytes / 压实与钉选状态</td></tr>
 <tr><td>POST</td><td><code>/api/v1/bson</code></td><td>原始 BSON 流整批上传；单号走 <code>X-Request-Id</code> 等头或 <code>?request_id=</code></td></tr>
 <tr><td>GET</td><td><code>/api/v1/export[.bson]</code></td><td>流式导出当前（或 <code>?version=N</code>）锁定版本的全部文档原始字节</td></tr>
+<tr><td>POST</td><td><code>/api/v1/opmsg</code></td><td>接收拼接的 MongoDB OP_MSG(2013) 帧：flag 仅位 0（置位验 CRC-32C）；insert+<code>documents</code> 覆写，delete+<code>deletes</code> 整篇删；整批全过升一版，错误带 <code>frame</code>/<code>offset</code></td></tr>
+<tr><td>GET</td><td><code>/api/v1/opmsg?since=N</code></td><td>锁起始版导出带 CRC 校验帧；省 since 按 _id 升序导全量；<code>0≤since&lt;起始版</code> 导变动终态（早于压实 409、坏参 400）</td></tr>
 <tr><td>GET</td><td><code>/api/v1/documents</code></td><td>文档清单（_id 与字节数）</td></tr>
 <tr><td>GET</td><td><code>/api/v1/documents/&lt;_id&gt;</code></td><td>取单篇原始 BSON</td></tr>
 <tr><td>POST</td><td><code>/api/v1/delete</code></td><td>JSON 批量点路径删字段：<code>{{"operations":[{{"_id":"...","path":"a.b.c"}}]}}</code></td></tr>
@@ -115,12 +152,31 @@ done</pre>
 
 <h2>错误响应</h2>
 <p>所有拒收均为 <code>4xx/5xx</code> JSON：<code>{{"ok":false,"error":"&lt;code&gt;","reason":"...","offset":&lt;字节偏移&gt;}}</code>。
-校验类错误整批拒收且不改变原状态；同单号不同载荷返回 <code>409 request_id_conflict</code> 并附 <code>original_version</code>。</p>
+<code>/opmsg</code> 错误额外带零基 <code>frame</code>（帧号）；<code>offset</code> 为相对整个拼接请求体的零基字节偏移。
+校验类错误整批拒收且不改变原状态、服务继续存活；同单号不同载荷返回 <code>409 request_id_conflict</code> 并附 <code>original_version</code>。</p>
 
 <h2>样本</h2>
 <p>仓库 <code>samples/</code> 含 <code>nested_valid.bson</code>（嵌套 + 全部允许类型 + 位宽/二进制样例）
-与 <code>samples/malformed/</code> 下各类畸形样本；<code>samples/MANIFEST.json</code> 记录每个样本期望的
-错误码与偏移，可用 <code>python3 tools/make_samples.py</code> 重新生成。</p>
+与 <code>samples/malformed/</code> 下各类畸形 BSON 样本；<code>samples/opmsg/</code> 含 5 个
+OP_MSG(2013) 好帧（CRC / 无校验、insert、两种 delete 形状、三帧拼接）与
+<code>samples/opmsg/malformed/</code> 下 17 个坏帧（空流、截断头、坏 opcode/flag、
+长度/CRC/段/内层 BSON/坏 _id/第二帧错）；<code>samples/MANIFEST.json</code> 记录每个样本期望的
+错误码、帧号与偏移，可用 <code>python3 tools/make_samples.py</code> 重新生成。</p>
+
+<h2>OP_MSG 回放与从仓同步</h2>
+<p><code>POST /api/v1/opmsg</code> 的请求体是<b>拼接帧</b>：每帧为 16 字节 MsgHeader
+（opCode=2013）+ flagBits + 段。本服务只接受 flag=0 或 0x1（checksumPresent，
+末 4 字节为对除校验外全部帧字节计算的 CRC-32C）。每帧须恰有一个 payloadType=0
+命令段和至少一个非空 payloadType=1 序列：<code>insert</code> 配 id 为
+<code>documents</code> 的序列（文档按 <code>_id</code> 覆写，批内末条胜出）；
+<code>delete</code> 配 id 为 <code>deletes</code> 的序列，条目为仅含非空串
+<code>_id</code> 的 <code>{{"_id":"x"}}</code> 或
+<code>{{"q":{{"_id":"x"}},"limit":1}}</code>，执行整篇删除；删除不存在的 _id 不报错。
+所有帧全部合法才提交<b>一个</b>新版本；任一帧失败返回 400 且原态不改。</p>
+<p><code>GET /api/v1/opmsg</code> 锁定当前起始版，输出带 CRC 的 OP_MSG insert 帧
+（全部活文档按 <code>_id</code> 升序）；<code>?since=N</code> 输出 N 之后变动 id 的
+<b>终态</b>帧（存活者 insert、被删者 delete），可直接回灌空仓或从仓完成同步，
+回灌后全量导出逐字节一致。</p>
 </body>
 </html>"""
 
@@ -351,6 +407,12 @@ class ArchiveHandler(BaseHTTPRequestHandler):
                 "/backup/export", "/archive.bson"):
             return self._h_export(query)
 
+        # ---- MongoDB OP_MSG (2013) replay / replica sync -----------------
+        if method in ("GET", "POST") and path in (
+                "/opmsg", "/op_msg", "/op-msg", "/mongo/opmsg",
+                "/wire/opmsg", "/mongodb/opmsg"):
+            return self._h_opmsg(method, query)
+
         # ---- documents ---------------------------------------------------
         if method == "GET" and path == "/documents":
             return self._send_json(200, {
@@ -369,7 +431,7 @@ class ArchiveHandler(BaseHTTPRequestHandler):
         m = re.fullmatch(r"/receipts/(?P<ticket>[^/]+)", path)
         if method == "GET" and m:
             return self._h_receipt(m.group("ticket"))
-        m = re.fullmatch(r"/samples/(?P<name>[A-Za-z0-9._-]+)", path)
+        m = re.fullmatch(r"/samples/(?P<name>[A-Za-z0-9._/-]+)", path)
         if method == "GET" and m:
             return self._h_sample(m.group("name"))
 
@@ -439,6 +501,8 @@ class ArchiveHandler(BaseHTTPRequestHandler):
                 "GET  /api/v1/stats",
                 "POST /api/v1/bson",
                 "GET  /api/v1/export",
+                "POST /api/v1/opmsg",
+                "GET  /api/v1/opmsg?since=N",
                 "GET  /api/v1/documents",
                 "GET  /api/v1/documents/{_id}",
                 "POST /api/v1/delete",
@@ -446,7 +510,29 @@ class ArchiveHandler(BaseHTTPRequestHandler):
                 "POST /api/v1/compact",
                 "GET  /api/v1/receipts/{ticket}",
                 "GET  /samples/{name}",
+                "GET  /samples/opmsg/{name}.opmsg",
             ],
+            "opmsg": {
+                "opcode": 2013,
+                "content": "concatenated OP_MSG frames (POST body) / "
+                           "checksummed OP_MSG frames (GET body)",
+                "flags_accepted": "0x0 (no checksum) or 0x1 "
+                                  "(checksumPresent + CRC-32C)",
+                "sections": "exactly one payloadType-0 command section "
+                            "plus a non-empty payloadType-1 sequence",
+                "insert": "command {insert: <coll>} + sequence id "
+                          "'documents'; documents overwrite by _id",
+                "delete": "command {delete: <coll>} + sequence id "
+                          "'deletes'; entries {_id: 'x'} or "
+                          "{q: {_id: 'x'}, limit: n} whole-delete",
+                "get_full": "GET /opmsg (no since): one CRC frame with all "
+                            "live documents sorted by _id",
+                "get_since": "GET /opmsg?since=N (0<=N<current): terminal "
+                             "insert/delete frames for changes after N; "
+                             "N before compaction -> 409, bad N -> 400",
+                "errors": "400 JSON with code/reason/frame(0-based)/"
+                          "offset(body-absolute, 0-based)",
+            },
         })
 
     def _reply_commit(self, manifest: dict[str, Any], outcome: str,
@@ -676,6 +762,172 @@ class ArchiveHandler(BaseHTTPRequestHandler):
             self.close_connection = True
         finally:
             snap.close()
+
+    # -- MongoDB OP_MSG (2013) -------------------------------------------
+
+    def _h_opmsg(self, method: str, query: dict[str, list[str]]) -> None:
+        if method == "POST":
+            return self._h_opmsg_post(query)
+        return self._h_opmsg_get(query)
+
+    def _h_opmsg_post(self, query: dict[str, list[str]]) -> None:
+        ticket = self._ticket(query)
+        generated = ticket is None
+        if generated:
+            ticket = self._new_ticket()
+
+        spool = self.store.tmp_path("opmsg")
+        try:
+            digest, _size = self._stream_body_to_file(spool)
+            sha = digest.hexdigest()
+
+            existing = self.store.get_receipt(ticket)
+            if existing is not None:
+                self.store._unlink_quiet(spool)
+                if existing.get("body_sha256") == sha \
+                        and existing.get("kind") == "opmsg":
+                    return self._reply_commit(
+                        existing, "replay", generated_ticket=generated)
+                raise TicketConflict(existing)
+
+            # Full wire + inner-BSON validation of every concatenated frame
+            # before any state change.  Raises OpmsgError (BSONError) with
+            # the zero-based frame index and body-absolute offset.
+            frames = parse_opmsg_file(
+                spool, max_doc_bytes=config.MAX_DOC_BYTES,
+                max_depth=config.MAX_DEPTH)
+
+            manifest, outcome = self.store.commit_opmsg(
+                ticket, sha, spool, frames)
+            self.store._unlink_quiet(spool)
+            if outcome == "replay":
+                return self._reply_commit(
+                    manifest, "replay", generated_ticket=generated)
+            if outcome == "conflict":
+                raise TicketConflict(manifest)
+            result = manifest.get("result") or {}
+            extra = {
+                "opmsg": True,
+                "opmsg_frames": result.get("frames", len(frames)),
+                "opmsg_insert_frames": result.get("insert_frames"),
+                "opmsg_delete_frames": result.get("delete_frames"),
+                "deletes_in_batch": result.get("deletes_in_batch"),
+                "deleted_count": result.get("deleted_count"),
+                "deleted_ids": result.get("deleted_ids"),
+            }
+            return self._reply_commit(
+                manifest, "created", generated_ticket=generated, extra=extra)
+        except TicketConflict:
+            self.store._unlink_quiet(spool)
+            raise
+        except (OpmsgError, BSONError, StoreError):
+            self.store._unlink_quiet(spool)
+            raise
+
+    def _h_opmsg_get(self, query: dict[str, list[str]]) -> None:
+        since_raw = (query.get("since") or [None])[0]
+        since: int | None = None
+        if since_raw is not None and since_raw != "":
+            try:
+                since = int(since_raw.strip())
+            except (ValueError, AttributeError):
+                raise StoreError(
+                    400, "bad_since",
+                    f"since must be a non-negative integer version, got "
+                    f"{since_raw!r}")
+            if since < 0:
+                raise StoreError(400, "bad_since",
+                                 "since must be a non-negative integer",
+                                 since=since)
+
+        export = self.store.acquire_opmsg_export(since)
+        try:
+            # Frame plan.  Each spec carries either pinned ``locs`` whose
+            # raw bytes are streamed from disk, or ``inline`` small BSON
+            # descriptor bytes (delete targets).  Wire lengths are known
+            # without reading document contents.
+            specs: list[dict[str, Any]] = []
+            if since is None:
+                if export.inserts:
+                    specs.append({
+                        "command": COMMAND_INSERT,
+                        "seq_id": SEQUENCE_DOCUMENTS,
+                        "lengths": [loc.length for _id, loc in export.inserts],
+                        "locs": [loc for _id, loc in export.inserts],
+                        "inline": [],
+                    })
+            else:
+                if export.inserts:
+                    specs.append({
+                        "command": COMMAND_INSERT,
+                        "seq_id": SEQUENCE_DOCUMENTS,
+                        "lengths": [loc.length for _id, loc in export.inserts],
+                        "locs": [loc for _id, loc in export.inserts],
+                        "inline": [],
+                    })
+                if export.deletes:
+                    descs = [delete_descriptor(doc_id)
+                             for doc_id in export.deletes]
+                    specs.append({
+                        "command": COMMAND_DELETE,
+                        "seq_id": SEQUENCE_DELETES,
+                        "lengths": [len(d) for d in descs],
+                        "locs": [],
+                        "inline": descs,
+                    })
+
+            total = sum(
+                frame_wire_length(
+                    spec["command"], spec["seq_id"], spec["lengths"],
+                    checksum=True)
+                for spec in specs)
+
+            mode = "full" if since is None else "changes"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(total))
+            self.send_header("X-Export-Version", str(export.version))
+            self.send_header("X-Archive-Version", config.SERVICE_VERSION)
+            self.send_header("X-OPMSG-Opcode", str(2013))
+            self.send_header("X-OPMSG-Checksum", "CRC-32C")
+            self.send_header("X-OPMSG-Mode", mode)
+            self.send_header("X-OPMSG-Frames", str(len(specs)))
+            if since is not None:
+                self.send_header("X-OPMSG-Since", str(since))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header(
+                "Content-Disposition",
+                f'attachment; filename="opmsg-v{export.version}-{mode}.opmsg"')
+            self.end_headers()
+
+            if self.command == "HEAD":
+                return
+
+            for frame_no, spec in enumerate(specs, start=1):
+                emitter = FrameEmitter(
+                    self.wfile.write, command=spec["command"],
+                    sequence_id=spec["seq_id"],
+                    document_lengths=spec["lengths"],
+                    request_id=frame_no, checksum=True)
+                for desc in spec["inline"]:
+                    emitter.emit_raw(desc)
+                for loc in spec["locs"]:
+                    self.store.stream_loc(loc, emitter.emit_raw)
+                emitter.finish()
+            try:
+                self.wfile.flush()
+            except OSError:
+                pass
+        except (BrokenPipeError, ConnectionResetError,
+                ConnectionAbortedError, OSError):
+            self.close_connection = True
+        except Exception as exc:  # noqa: BLE001 - headers already sent
+            sys.stderr.write(
+                f"[bson-archive] /opmsg export aborted at "
+                f"v{export.version}: {type(exc).__name__}: {exc}\n")
+            self.close_connection = True
+        finally:
+            export.snap.close()
 
     def _h_get_document(self, doc_id: str) -> None:
         if doc_id in ("", ".", "..") or "/" in doc_id:

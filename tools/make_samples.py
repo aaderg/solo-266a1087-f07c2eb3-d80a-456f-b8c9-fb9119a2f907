@@ -28,10 +28,15 @@ sys.path.insert(0, str(REPO_ROOT))
 from bsonarchive.bson import (  # noqa: E402
     BSONError, Binary, Int32, Int64, encode_document, validate_stream,
 )
+from bsonarchive.opmsg import (  # noqa: E402
+    OPCODE_OP_MSG, build_opmsg_frame, delete_descriptor, parse_opmsg_file,
+)
 from bsonarchive import config  # noqa: E402
 
 SAMPLES = REPO_ROOT / "samples"
 MAL = SAMPLES / "malformed"
+OPMSG = SAMPLES / "opmsg"
+OPMSG_BAD = OPMSG / "malformed"
 
 
 def raw_doc(body: bytes) -> bytes:
@@ -191,6 +196,229 @@ def build_malformed() -> dict[str, bytes]:
     return files
 
 
+# ---------------------------------------------------------------------------
+# MongoDB OP_MSG (opcode 2013) frames for /opmsg
+# ---------------------------------------------------------------------------
+
+def _patch_u32(frame: bytes, offset: int, value: int) -> bytes:
+    return frame[:offset] + struct.pack("<I", value) + frame[offset + 4:]
+
+
+def build_opmsg_good() -> dict[str, bytes]:
+    """Valid concatenated OP_MSG fixtures (CRC and no-CRC flag variants)."""
+    files: dict[str, bytes] = {}
+
+    docs_crc = [
+        encode_document([
+            ("_id", "opmsg-001"),
+            ("name", "OP_MSG 抓包回放"),
+            ("count", Int32(42)),
+            ("big", Int64(9_000_000_000)),
+            ("active", True),
+            ("payload", Binary(bytes(range(64)), 0x00)),
+            ("meta", [("source", "capture"), ("depth", [("ok", True)])]),
+            ("unicode", "同步 ✓"),
+        ]),
+        encode_document([
+            ("_id", "opmsg-002"),
+            ("tag", "replica-sync"),
+            ("seq", Int64(7)),
+            ("blob", Binary(b"\xde\xad\xbe\xef", 0x80)),
+        ]),
+        encode_document([("_id", "opmsg-003"), ("v", Int32(1)),
+                         ("ready", False)]),
+    ]
+    files["good_insert_crc.opmsg"] = build_opmsg_frame(
+        "insert", "documents", docs_crc, request_id=1001, checksum=True)
+
+    docs_nocrc = [
+        encode_document([("_id", "opmsg-b1"), ("note", "no checksum flag"),
+                         ("n", Int32(1))]),
+        encode_document([("_id", "opmsg-b2"), ("ok", True)]),
+    ]
+    files["good_insert_nocrc.opmsg"] = build_opmsg_frame(
+        "insert", "documents", docs_nocrc, request_id=1002, checksum=False)
+
+    files["good_delete_crc.opmsg"] = build_opmsg_frame(
+        "delete", "deletes",
+        [delete_descriptor("opmsg-001"), delete_descriptor("opmsg-002")],
+        request_id=1003, checksum=True)
+
+    # Real-capture shaped delete descriptor: {q: {_id: ...}, limit: 1}.
+    q_desc = encode_document([
+        ("q", {"_id": "opmsg-003"}),
+        ("limit", Int32(1)),
+    ])
+    files["good_delete_qshape_crc.opmsg"] = build_opmsg_frame(
+        "delete", "deletes", [q_desc], request_id=1004, checksum=True)
+
+    # Concatenation of three frames with mixed flags and cross-frame order:
+    # insert mix-1/mix-2 (no CRC), delete mix-1 (CRC), insert mix-3 (CRC).
+    f0 = build_opmsg_frame(
+        "insert", "documents",
+        [encode_document([("_id", "mix-1"), ("stage", "first")]),
+         encode_document([("_id", "mix-2"), ("stage", "keep")])],
+        request_id=2001, checksum=False)
+    f1 = build_opmsg_frame(
+        "delete", "deletes", [delete_descriptor("mix-1")],
+        request_id=2002, checksum=True)
+    f2 = build_opmsg_frame(
+        "insert", "documents",
+        [encode_document([("_id", "mix-3"), ("stage", "last")])],
+        request_id=2003, checksum=True)
+    files["good_mixed_concat.opmsg"] = f0 + f1 + f2
+
+    return files
+
+
+def build_opmsg_bad() -> dict[str, bytes]:
+    """Malformed OP_MSG fixtures; expected code/frame/offset are recorded
+    by actually running the project parser over each file."""
+    files: dict[str, bytes] = {}
+
+    files["empty.opmsg"] = b""
+    files["truncated_header.opmsg"] = b"\x00\x00"
+
+    # Wrong opcode (patch the opcode field at header offset 12 in a
+    # checksum-free frame so the CRC path is not involved).
+    good_nocrc = build_opmsg_frame(
+        "insert", "documents",
+        [encode_document([("_id", "x"), ("v", Int32(1))])],
+        request_id=1, checksum=False)
+    files["bad_opcode.opmsg"] = _patch_u32(good_nocrc, 12, 9999)
+
+    # Flag bit other than bit 0 set (flags live at header offset 16).
+    files["bad_flags.opmsg"] = _patch_u32(good_nocrc, 16, 0x00000002)
+
+    # Valid CRC frame with one checksum trailer byte corrupted.
+    crc_frame = build_opmsg_frame(
+        "insert", "documents",
+        [encode_document([("_id", "crc-x"), ("v", Int32(1))])],
+        request_id=2, checksum=True)
+    files["bad_checksum.opmsg"] = crc_frame[:-1] + bytes([crc_frame[-1] ^ 0xFF])
+
+    # messageLength smaller than the 20-byte header+flags prefix.
+    files["bad_length_small.opmsg"] = struct.pack(
+        "<IIII", 19, 1, 0, OPCODE_OP_MSG)
+
+    # Declared length far beyond the body: must fail at the length field
+    # without allocating according to the declaration.
+    files["bad_length_exceeds.opmsg"] = (
+        struct.pack("<IIII", 0x7FFFFFFF, 1, 0, OPCODE_OP_MSG)
+        + struct.pack("<I", 0))
+
+    # Unknown section payloadType 9 right after flags.
+    sec = b"\x09" + b"unknown-section-bytes"
+    files["bad_section_type.opmsg"] = (
+        struct.pack("<IIII", 16 + 4 + len(sec), 1, 0, OPCODE_OP_MSG)
+        + struct.pack("<I", 0) + sec)
+
+    # Type-1 sequence whose size prefix runs past the frame.
+    ident = b"documents\x00"
+    seq_body = struct.pack("<i", 9999) + ident + encode_document(
+        [("_id", "seq-x")])
+    seq_section = b"\x01" + seq_body
+    files["bad_sequence_size.opmsg"] = (
+        struct.pack("<IIII", 16 + 4 + len(seq_section), 1, 0,
+                    OPCODE_OP_MSG)
+        + struct.pack("<I", 0) + seq_section)
+
+    # Type-1 deletes sequence with a correct size but zero documents.
+    empty_ident = b"deletes\x00"
+    empty_seq = struct.pack("<i", 4 + len(empty_ident)) + empty_ident
+    empty_seq_section = b"\x01" + empty_seq
+    files["empty_sequence.opmsg"] = (
+        struct.pack("<IIII", 16 + 4 + len(empty_seq_section), 1, 0,
+                    OPCODE_OP_MSG)
+        + struct.pack("<I", 0) + empty_seq_section)
+
+    # A frame with only a type-1 sequence and no type-0 command section.
+    only_seq = b"\x01" + build_sequence_for_sample(
+        "documents", [encode_document([("_id", "no-cmd")])])
+    files["missing_command.opmsg"] = (
+        struct.pack("<IIII", 16 + 4 + len(only_seq), 1, 0, OPCODE_OP_MSG)
+        + struct.pack("<I", 0) + only_seq)
+
+    # insert command paired with a misnamed sequence identifier.
+    cmd = encode_document([("insert", "archive")])
+    wrong_seq = b"\x01" + build_sequence_for_sample(
+        "docs", [encode_document([("_id", "wrong-id")])])
+    body_sections = b"\x00" + cmd + wrong_seq
+    files["wrong_identifier.opmsg"] = (
+        struct.pack("<IIII", 16 + 4 + len(body_sections), 1, 0,
+                    OPCODE_OP_MSG)
+        + struct.pack("<I", 0) + body_sections)
+
+    # Inner BSON violation inside a documents sequence (double type 0x01).
+    bad_double = raw_doc(
+        b"\x01d\x00" + struct.pack("<d", 1.5) + b"\x00")
+    files["inner_unsupported_type.opmsg"] = build_opmsg_frame(
+        "insert", "documents", [bad_double], request_id=3, checksum=True)
+
+    # Inner BSON violation: invalid UTF-8 in a document key.
+    bad_key = raw_doc(b"\x02" + b"\xff\xfe\x00"
+                      + struct.pack("<i", 2) + b"a\x00" + b"\x00")
+    files["inner_bad_utf8.opmsg"] = build_opmsg_frame(
+        "insert", "documents", [bad_key], request_id=4, checksum=True)
+
+    # Delete descriptor without any _id / q._id.
+    no_id_desc = encode_document([("foo", "bar")])
+    files["delete_missing_id.opmsg"] = build_opmsg_frame(
+        "delete", "deletes", [no_id_desc], request_id=5, checksum=True)
+
+    # Delete descriptor with an empty-string top-level _id.
+    empty_id_desc = encode_document([("_id", "")])
+    files["delete_empty_id.opmsg"] = build_opmsg_frame(
+        "delete", "deletes", [empty_id_desc], request_id=6, checksum=True)
+
+    # Good frame followed by a frame carrying a bad flag: the error must
+    # report frame index 1 and the absolute offset of the second header.
+    first = build_opmsg_frame(
+        "insert", "documents",
+        [encode_document([("_id", "second-0")])],
+        request_id=7, checksum=True)
+    second = build_opmsg_frame(
+        "insert", "documents",
+        [encode_document([("_id", "second-1")])],
+        request_id=8, checksum=False)
+    second_bad = _patch_u32(second, 16, 0x00000002)
+    files["second_frame_bad_flags.opmsg"] = first + second_bad
+
+    return files
+
+
+def build_sequence_for_sample(identifier: str, docs: list[bytes]) -> bytes:
+    """Local copy of the OP_MSG document-sequence wire packing."""
+    ident = identifier.encode("utf-8") + b"\x00"
+    body = ident + b"".join(docs)
+    return struct.pack("<i", 4 + len(body)) + body
+
+
+def opmsg_actual(path: Path) -> dict[str, Any]:
+    """Run the project OP_MSG parser and summarize its verdict."""
+    try:
+        frames = parse_opmsg_file(
+            str(path), max_doc_bytes=config.MAX_DOC_BYTES,
+            max_depth=config.MAX_DEPTH)
+    except BSONError as exc:
+        return {"ok": False, "code": exc.code,
+                "frame": getattr(exc, "frame_index", 0),
+                "offset": exc.offset, "reason": exc.reason}
+    return {
+        "ok": True,
+        "frames": [
+            {
+                "index": f.index, "length": f.length, "flags": f.flags,
+                "checksum": f.has_checksum, "command": f.command,
+                "collection": f.collection,
+                "write_ids": [d.id for d in f.writes],
+                "delete_ids": list(f.delete_ids),
+            }
+            for f in frames
+        ],
+    }
+
+
 def main() -> int:
     SAMPLES.mkdir(parents=True, exist_ok=True)
     MAL.mkdir(parents=True, exist_ok=True)
@@ -206,6 +434,13 @@ def main() -> int:
         },
         "allowed_types": ["string(0x02)", "document(0x03)", "binary(0x05)",
                            "boolean(0x08)", "int32(0x10)", "int64(0x12)"],
+        "opmsg": {
+            "opcode": OPCODE_OP_MSG,
+            "flags_accepted": "0x00000000 (no checksum) or 0x00000001 "
+                              "(CRC-32C over all bytes except trailer)",
+            "good": [],
+            "malformed": [],
+        },
         "valid": [],
         "malformed": [],
     }
@@ -260,6 +495,36 @@ def main() -> int:
             print(f"  {rel}: {exc.code} offset={exc.offset} "
                   f"-- {exc.reason[:80]}")
         manifest["malformed"].append(entry)
+
+    # ---- OP_MSG (2013) good + bad frames -----------------------------
+    OPMSG.mkdir(parents=True, exist_ok=True)
+    OPMSG_BAD.mkdir(parents=True, exist_ok=True)
+    for rel, data in sorted(build_opmsg_good().items()):
+        path = write_file(f"opmsg/{rel}", data)
+        actual = opmsg_actual(path)
+        if not actual.get("ok"):
+            raise RuntimeError(
+                f"good OP_MSG sample {rel} failed validation: "
+                f"{actual.get('code')} @ {actual.get('offset')}: "
+                f"{actual.get('reason')}")
+        manifest["opmsg"]["good"].append({
+            "file": f"opmsg/{rel}", "bytes": len(data), "actual": actual,
+        })
+        print(f"  opmsg/{rel}: {len(data)} bytes -> "
+              f"{[f['command'] + ':' + str(f['write_ids'] or f['delete_ids']) for f in actual.get('frames', [])]}")
+
+    for rel, data in sorted(build_opmsg_bad().items()):
+        path = write_file(f"opmsg/malformed/{rel}", data)
+        actual = opmsg_actual(path)
+        entry = {"file": f"opmsg/malformed/{rel}", "bytes": len(data),
+                 "actual": actual}
+        manifest["opmsg"]["malformed"].append(entry)
+        if actual.get("ok"):
+            print(f"  opmsg/malformed/{rel}: UNEXPECTEDLY VALID")
+        else:
+            print(f"  opmsg/malformed/{rel}: {actual['code']} "
+                  f"frame={actual['frame']} offset={actual['offset']} "
+                  f"-- {actual['reason'][:70]}")
 
     manifest_path = SAMPLES / "MANIFEST.json"
     manifest_path.write_text(

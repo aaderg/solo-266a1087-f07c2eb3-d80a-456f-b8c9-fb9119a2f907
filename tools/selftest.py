@@ -37,6 +37,9 @@ from bsonarchive.bson import (  # noqa: E402
     Binary, Int32, Int64, BSONError, decode_document, encode_document,
     validate_stream,
 )
+from bsonarchive.opmsg import (  # noqa: E402
+    build_opmsg_frame, delete_descriptor, parse_opmsg_file,
+)
 from bsonarchive import config  # noqa: E402
 from bsonarchive.server import create_server  # noqa: E402
 from bsonarchive.store import Store  # noqa: E402
@@ -1010,24 +1013,607 @@ def phase_aliases_samples(tmp: Path) -> None:
         stop_inproc(store, httpd)
 
 
+# ---------------------------------------------------------------------------
+# Phase 10: MongoDB OP_MSG (2013) /opmsg replay + replica sync
+# ---------------------------------------------------------------------------
+
+def crc32c_bitwise(data: bytes) -> int:
+    """Independent (bitwise) CRC-32C used to audit exported frame checksums."""
+    crc = 0xFFFFFFFF
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            if crc & 1:
+                crc = (crc >> 1) ^ 0x82F63B78
+            else:
+                crc >>= 1
+    return crc ^ 0xFFFFFFFF
+
+
+def walk_opmsg_frames(body: bytes) -> list[dict[str, Any]]:
+    """Minimal independent OP_MSG walker: split frames by length, verify
+    the CRC-32C trailer with the bitwise implementation, and decode the
+    section layout (command doc + document sequences)."""
+    out: list[dict[str, Any]] = []
+    pos = 0
+    idx = 0
+    while pos < len(body):
+        assert len(body) - pos >= 16, f"frame {idx} header truncated"
+        length, rid, rto, opcode = struct.unpack_from("<IIII", body, pos)
+        assert opcode == 2013, f"frame {idx} opcode {opcode}"
+        frame = body[pos:pos + length]
+        assert len(frame) == length
+        flags = struct.unpack_from("<I", frame, 16)[0]
+        if flags & 0x1:
+            want = struct.unpack_from("<I", frame, length - 4)[0]
+            got = crc32c_bitwise(frame[:-4])
+            assert got == want, f"frame {idx} CRC mismatch {got:08x}!={want:08x}"
+        section_end = length - (4 if flags & 0x1 else 0)
+        p = 20
+        command: dict[str, Any] | None = None
+        sequences: list[tuple[str, list[bytes]]] = []
+        while p < section_end:
+            ptype = frame[p]
+            p += 1
+            if ptype == 0:
+                dlen = struct.unpack_from("<i", frame, p)[0]
+                command = decode_document(frame[p:p + dlen])
+                p += dlen
+            elif ptype == 1:
+                seq_size_pos = p
+                seq_size = struct.unpack_from("<i", frame, p)[0]
+                seq_end = seq_size_pos + seq_size
+                ident_nul = frame.index(0, p + 4, seq_end)
+                ident = frame[p + 4:ident_nul].decode("utf-8")
+                dp = ident_nul + 1
+                docs: list[bytes] = []
+                while dp < seq_end:
+                    dlen = struct.unpack_from("<i", frame, dp)[0]
+                    docs.append(frame[dp:dp + dlen])
+                    dp += dlen
+                assert dp == seq_end
+                sequences.append((ident, docs))
+                p = seq_end
+            else:
+                raise AssertionError(f"bad payloadType {ptype}")
+        assert p == section_end
+        out.append({"index": idx, "flags": flags, "command": command,
+                    "sequences": sequences, "length": length})
+        pos += length
+        idx += 1
+    assert pos == len(body)
+    return out
+
+
+def post_opmsg(cli: Client, data: bytes, ticket: str | None = None,
+               path: str = "/api/v1/opmsg") -> tuple[int, dict, dict[str, str]]:
+    headers = {"Content-Type": "application/octet-stream"}
+    if ticket is not None:
+        headers["X-Request-Id"] = ticket
+    return cli.json_call("POST", path, raw_body=data, headers=headers)
+
+
+def get_opmsg(cli: Client, since: int | None = None,
+              path: str = "/api/v1/opmsg") -> tuple[int, bytes, dict[str, str]]:
+    url = path + (f"?since={since}" if since is not None else "")
+    return cli.raw("GET", url)
+
+
+def phase_opmsg(tmp: Path) -> None:
+    section("10. OP_MSG 2013: /opmsg ingest, whole-delete, checksummed export, since sync")
+    manifest = json.loads((SAMPLES / "MANIFEST.json").read_text())
+    opm = manifest["opmsg"]
+
+    # ---- 10.1 bundled malformed OP_MSG samples match MANIFEST exactly ----
+    data_dir = tmp / "store-opmsg"
+    store, httpd, cli = start_inproc(str(data_dir), compact_every=1000)
+    try:
+        for entry in opm["malformed"]:
+            path = SAMPLES / entry["file"]
+            data = path.read_bytes()
+            act = entry["actual"]
+            st, obj, _ = post_opmsg(cli, data,
+                                    ticket="opmsg-bad-" + path.stem)
+            ok = (st == 400 and obj.get("code") == act["code"]
+                  and obj.get("frame") == act["frame"]
+                  and obj.get("offset") == act["offset"]
+                  and bool(obj.get("reason")))
+            check(ok, f"sample {path.name}: HTTP {st} code={obj.get('code')} "
+                      f"frame={obj.get('frame')} offset={obj.get('offset')} "
+                      f"manifest {act['code']} f{act['frame']}@{act['offset']}",
+                  obj if not ok else None)
+        st, obj, _ = post_opmsg(cli, b"", ticket="opmsg-empty-direct")
+        check(st == 400 and obj.get("code") == "empty_opmsg_stream"
+              and obj.get("frame") == 0 and obj.get("offset") == 0,
+              "direct empty /opmsg -> empty_opmsg_stream f0@0", obj)
+        st = cli.stats()
+        check(st["version"] == 0 and st["documents"] == 0 and st["receipts"] == 0,
+              "all OP_MSG rejections leave version/docs/receipts unchanged", st)
+        st, health, _ = cli.json_call("GET", "/healthz")
+        check(st == 200 and health.get("store_version") == 0,
+              "service alive after OP_MSG bad-frame flood")
+
+        # Sample files are also reachable over HTTP under samples/opmsg/.
+        st, data, hdrs = cli.raw(
+            "GET", "/samples/opmsg/good_insert_crc.opmsg")
+        check(st == 200 and len(data)
+              == (SAMPLES / "opmsg/good_insert_crc.opmsg").stat().st_size,
+              "OP_MSG sample served over HTTP with subdirectory route")
+
+        # ---- 10.2 insert + whole delete + idempotency + 404 tie-in ----
+        nested_bytes = (SAMPLES / "nested_valid.bson").read_bytes()
+        recs = validate_stream(str(SAMPLES / "nested_valid.bson"),
+                               max_doc_bytes=config.MAX_DOC_BYTES,
+                               max_depth=config.MAX_DEPTH)
+        nested_docs = [nested_bytes[r.offset:r.offset + r.length] for r in recs]
+        nested_ids = [r.id for r in recs]
+        check(nested_ids == ["root-001", "root-002", "root-003"],
+              "nested sample splits into three raw documents", nested_ids)
+
+        ins_frame = build_opmsg_frame(
+            "insert", "documents", nested_docs, request_id=1, checksum=True)
+        st, resp, _ = post_opmsg(cli, ins_frame, "op-ins-1")
+        check(st == 200 and resp.get("version") == 1
+              and resp.get("kind") == "opmsg"
+              and resp.get("opmsg_frames") == 1
+              and resp.get("documents_in_batch") == 3
+              and resp.get("distinct_ids") == 3,
+              "checksummed insert frame commits one version with 3 docs",
+              (st, resp))
+
+        for doc_id, raw in zip(nested_ids, nested_docs):
+            st, got, _ = cli.raw("GET", f"/api/v1/documents/{doc_id}")
+            check(st == 200 and got == raw,
+                  f"OP_MSG inserted {doc_id} stored byte-for-byte")
+
+        st, replay, _ = post_opmsg(cli, ins_frame, "op-ins-1")
+        check(st == 200 and replay.get("version") == 1
+              and replay.get("idempotent") is True,
+              "/opmsg ticket replay returns original version", replay)
+        st, conf, _ = post_opmsg(cli, ins_frame + b"\x00", "op-ins-1")
+        check(st == 409 and conf.get("error") == "request_id_conflict"
+              and conf.get("original_version") == 1,
+              "/opmsg same ticket different bytes -> 409", (st, conf))
+
+        del_frame = build_opmsg_frame(
+            "delete", "deletes",
+            [delete_descriptor("root-001"), delete_descriptor("root-002")],
+            request_id=2, checksum=True)
+        st, dresp, _ = post_opmsg(cli, del_frame, "op-del-1")
+        check(st == 200 and dresp.get("version") == 2
+              and dresp.get("deletes_in_batch") == 2
+              and dresp.get("deleted_ids") == ["root-001", "root-002"]
+              and dresp.get("documents_total") == 1,
+              "delete frame whole-removes two _ids in one version",
+              (st, dresp))
+        for gone in ("root-001", "root-002"):
+            st, _d, _ = cli.raw("GET", f"/api/v1/documents/{gone}")
+            check(st == 404, f"GET single deleted {gone} -> 404")
+            st, obj, _ = cli.json_call(
+                "DELETE", f"/api/v1/documents/{gone}/fields?path=meta.a",
+                headers={"X-Request-Id": f"op-fd-{gone}"})
+            check(st == 404 and obj.get("code") == "document_not_found",
+                  f"field delete on whole-deleted {gone} -> 404", (st, obj))
+
+        # q-wrapper delete descriptor with optional limit (缺项/形状兼容).
+        q_desc = encode_document([
+            ("q", {"_id": "root-003"}),
+            ("limit", Int32(1)),
+        ])
+        q_frame = build_opmsg_frame("delete", "deletes", [q_desc],
+                                   request_id=3, checksum=False)
+        st, qresp, _ = post_opmsg(cli, q_frame, "op-del-q")
+        check(st == 200 and qresp.get("version") == 3
+              and qresp.get("deleted_ids") == ["root-003"],
+              "q.{_id}+limit delete descriptor accepted (no CRC flag)",
+              (st, qresp))
+        st, _d, _ = cli.raw("GET", "/api/v1/documents/root-003")
+        check(st == 404, "q-shape delete removed root-003")
+
+        # Deleting a missing id is harmless (idempotent no-op content).
+        ghost_del = build_opmsg_frame(
+            "delete", "deletes", [delete_descriptor("ghost-id")],
+            request_id=4, checksum=True)
+        st, gresp, _ = post_opmsg(cli, ghost_del, "op-del-ghost")
+        check(st == 200 and gresp.get("version") == 4
+              and gresp.get("deleted_count") == 1,
+              "delete of absent _id accepted (缺项无碍)", (st, gresp))
+
+        # Re-insert a previously deleted id in a later frame: resurrection
+        # stores the exact original bytes and bumps the version.
+        resurrect = build_opmsg_frame(
+            "insert", "documents", [nested_docs[0]], request_id=5, checksum=True)
+        st, rresp, _ = post_opmsg(cli, resurrect, "op-resurrect")
+        check(st == 200 and rresp.get("version") == 5
+              and rresp.get("documents_total") == 1,
+              "re-insert after whole-delete resurrects _id at v5", (st, rresp))
+        st, got, _ = cli.raw("GET", "/api/v1/documents/root-001")
+        check(st == 200 and got == nested_docs[0],
+              "resurrected document byte-identical to original")
+
+        # Two more docs so the export ordering / round-trip is non-trivial.
+        extra = [
+            encode_document([("_id", "sync-a"), ("seq", Int64(1)),
+                             ("pad", "a" * 40)]),
+            encode_document([("_id", "sync-b"), ("seq", Int64(2)),
+                             ("bin", Binary(b"\x09\x08\x07", 0x02))]),
+        ]
+        st, eresp, _ = post_opmsg(
+            cli, build_opmsg_frame("insert", "documents", extra,
+                                   request_id=6, checksum=True), "op-extra")
+        check(st == 200 and eresp.get("version") == 6
+              and cli.stats()["documents"] == 3,
+              "seed two more docs -> 3 live", (st, eresp))
+
+        # ---- 10.3 GET full checksummed export + empty-replay equality ----
+        st, full, fh = get_opmsg(cli)
+        check(st == 200 and fh.get("x-opmsg-mode") == "full"
+              and fh.get("x-opmsg-frames") == "1"
+              and fh.get("x-export-version") == "6"
+              and fh.get("x-opmsg-checksum") == "CRC-32C"
+              and int(fh["content-length"]) == len(full),
+              "GET /opmsg full: one CRC frame, locked v6, exact length", fh)
+        frames = walk_opmsg_frames(full)
+        check(len(frames) == 1 and frames[0]["flags"] == 1
+              and frames[0]["command"] == {"insert": "archive"},
+              "export frame is a checksummed insert command",
+              [(f["flags"], f["command"]) for f in frames])
+        exp_ids = [decode_document(d)["_id"]
+                   for _ident, docs in frames[0]["sequences"] for d in docs]
+        check(exp_ids == ["root-001", "sync-a", "sync-b"],
+              "full export documents sorted by _id", exp_ids)
+        # Every exported document byte equals the stored document.
+        for doc_bytes in [d for _i, docs in frames[0]["sequences"] for d in docs]:
+            did = decode_document(doc_bytes)["_id"]
+            st, stored, _ = cli.raw("GET", f"/api/v1/documents/{did}")
+            check(st == 200 and stored == doc_bytes,
+                  f"exported {did} bytes match stored Loc bytes")
+
+        # Replay the exported frame stream into a fresh empty store.
+        dst_dir = tmp / "store-opmsg-dst"
+        dst_store, dst_httpd, dst = start_inproc(str(dst_dir), compact_every=1000)
+        try:
+            st, imp, _ = post_opmsg(dst, full, "op-rt-full")
+            check(st == 200 and imp.get("version") == 1
+                  and imp.get("documents_total") == 3,
+                  "replay GET /opmsg frames into empty store -> v1, 3 docs",
+                  (st, imp))
+            st, full2, fh2 = get_opmsg(dst)
+            check(st == 200 and full2 == full,
+                  "re-export after empty-replay is byte-identical "
+                  "(frames + CRC deterministic)")
+            for did in ("root-001", "sync-a", "sync-b"):
+                st, a, _ = cli.raw("GET", f"/api/v1/documents/{did}")
+                st2, b, _ = dst.raw("GET", f"/api/v1/documents/{did}")
+                check(st == 200 and st2 == 200 and a == b,
+                      f"replica document {did} byte-identical")
+        finally:
+            stop_inproc(dst_store, dst_httpd)
+
+        # ---- 10.4 since change feed: terminal states incl. deletes -------
+        st, since0, sh = get_opmsg(cli, since=0)
+        check(st == 200 and sh.get("x-opmsg-mode") == "changes"
+              and sh.get("x-opmsg-since") == "0"
+              and sh.get("x-opmsg-frames") == "2",
+              "since=0 -> insert + delete terminal frames", sh)
+        sf = walk_opmsg_frames(since0)
+        summary = []
+        for fr in sf:
+            cmd = next(iter(fr["command"])) if fr["command"] else None
+            for ident, docs in fr["sequences"]:
+                ids = [decode_document(d)["_id"] for d in docs]
+                summary.append((cmd, ident, ids))
+        check(summary == [
+            ("insert", "documents", ["root-001", "sync-a", "sync-b"]),
+            ("delete", "deletes", ["ghost-id", "root-002", "root-003"]),
+        ], "since feed carries terminal inserts sorted and terminal deletes",
+            summary)
+
+        # Replaying the since=0 terminal feed into another empty store
+        # converges to the same full export (deletes target absent ids).
+        sync_dir = tmp / "store-opmsg-sync"
+        sync_store, sync_httpd, synccli = start_inproc(str(sync_dir),
+                                                        compact_every=1000)
+        try:
+            st, imp, _ = post_opmsg(synccli, since0, "op-rt-since0")
+            check(st == 200 and imp.get("version") == 1
+                  and imp.get("documents_total") == 3,
+                  "since=0 terminal feed replays into empty store -> 3 docs",
+                  (st, imp))
+            st, sync_full, _ = get_opmsg(synccli)
+            check(st == 200 and sync_full == full,
+                  "empty-replay via since feed yields identical full export")
+        finally:
+            stop_inproc(sync_store, sync_httpd)
+
+        # Bad since parameters -> 400.
+        for bad in ("abc", "-1", "1.5", "999", "6"):
+            st, obj, _ = cli.json_call("GET", f"/api/v1/opmsg?since={bad}")
+            check(st == 400 and obj.get("code") == "bad_since",
+                  f"bad since={bad!r} -> 400 bad_since", (st, obj))
+
+        # Compaction boundary makes old cursors 409.
+        st, comp, _ = cli.json_call("POST", "/api/v1/compact", {})
+        check(st == 200 and comp.get("compacted") is True
+              and cli.stats()["compaction"]["compacted_version"] == 6,
+              "sync compaction at v6 sets boundary", (st, comp))
+        st, obj, _ = cli.json_call("GET", "/api/v1/opmsg?since=0")
+        check(st == 409 and obj.get("code") == "version_unavailable"
+              and obj.get("compacted_version") == 6,
+              "since before compaction boundary -> 409 version_unavailable",
+              (st, obj))
+        st, obj, _ = cli.json_call("GET", "/api/v1/opmsg?since=5")
+        check(st == 409 and obj.get("code") == "version_unavailable",
+              "since=5 (< compacted v6) -> 409", (st, obj))
+
+        # New commit after compaction opens a valid cursor at the boundary.
+        post_doc = encode_document([("_id", "post-compact-1"), ("ok", True)])
+        st, pr, _ = post_opmsg(
+            cli, build_opmsg_frame("insert", "documents", [post_doc],
+                                   request_id=7, checksum=True),
+            "op-post-compact")
+        check(st == 200 and pr.get("version") == 7,
+              "write after compaction continues at v7", (st, pr))
+        st, after, ah = get_opmsg(cli, since=6)
+        check(st == 200 and ah.get("x-opmsg-frames") == "1",
+              "since=compacted_version=6 is a valid cursor", ah)
+        af = walk_opmsg_frames(after)
+        after_ids = [decode_document(d)["_id"]
+                     for _i, docs in af[0]["sequences"] for d in docs]
+        check(after_ids == ["post-compact-1"],
+              "post-compact since feed contains only the new terminal doc",
+              after_ids)
+        st, full_now, _ = get_opmsg(cli)
+        fn = walk_opmsg_frames(full_now)
+        now_ids = [decode_document(d)["_id"]
+                   for _i, docs in fn[0]["sequences"] for d in docs]
+        check(now_ids == ["post-compact-1", "root-001", "sync-a", "sync-b"],
+              "full export after compaction includes all live docs sorted",
+              now_ids)
+    finally:
+        stop_inproc(store, httpd)
+
+    # ---- 10.5 slow pinned OP_MSG export under concurrent opmsg traffic
+    #      + compaction + disk budget -------------------------------------
+    cdir = tmp / "store-opmsg-conc"
+    cstore, chttpd, ccli = start_inproc(str(cdir), compact_every=1000)
+    try:
+        big_blob = bytes((i * 13 + 1) & 0xFF for i in range(1_500_000))
+        seed_docs = [
+            encode_document([("_id", "opbig"), ("blob", Binary(big_blob, 0)),
+                             ("tag", "opmsg-pin")]),
+        ] + [encode_document([("_id", f"opseed-{i:02d}"),
+                              ("i", Int32(i)), ("pad", f"p{i}" * 12)])
+             for i in range(24)]
+        st, r, _ = post_opmsg(
+            ccli,
+            build_opmsg_frame("insert", "documents", seed_docs,
+                              request_id=100, checksum=True),
+            "op-conc-seed")
+        check(st == 200 and r["version"] == 1 and r["documents_total"] == 25,
+              "concurrency store seeded with 25 docs incl. 1.5 MiB blob", r)
+        v0 = ccli.stats()["version"]
+        st, expected, eh = get_opmsg(ccli)
+        check(st == 200 and eh.get("x-export-version") == str(v0),
+              f"baseline OP_MSG export locked at v{v0}")
+
+        slow = SlowExport(ccli.port, path="/api/v1/opmsg",
+                          chunk=8192, delay=0.03)
+        slow.start()
+        slow.started.wait(timeout=10)
+        check(slow.error is None and slow.export_version == v0,
+              "slow OP_MSG export header pins starting version",
+              (slow.error, slow.export_version, v0))
+
+        for i in range(12):
+            doc = encode_document([("_id", f"opcc-{i:03d}"),
+                                   ("i", Int64(1000 + i)),
+                                   ("pad", f"payload-{i}" * 8)])
+            st, rr, _ = post_opmsg(
+                ccli,
+                build_opmsg_frame("insert", "documents", [doc],
+                                  request_id=200 + i, checksum=(i % 2 == 0)),
+                f"opcc-w-{i:03d}")
+            if i == 0:
+                check(st == 200 and rr["version"] == 2,
+                      "concurrent OP_MSG write commits", (st, rr))
+        st, dr, _ = post_opmsg(
+            ccli,
+            build_opmsg_frame("delete", "deletes",
+                              [delete_descriptor("opseed-00"),
+                               delete_descriptor("opbig")],
+                              request_id=300, checksum=True),
+            "opcc-del-1")
+        check(st == 200 and dr["version"] > v0,
+              "concurrent OP_MSG whole-delete commits", (st, dr))
+        st, comp, _ = ccli.json_call("POST", "/api/v1/compact", {})
+        check(st == 200 and comp.get("compacted") is True,
+              "compaction during slow OP_MSG export")
+        for i in range(8):
+            doc = encode_document([("_id", f"ophot-{i % 3}"),
+                                   ("seq", Int32(i)),
+                                   ("blob", Binary(bytes([i & 0xFF]) * 4096))])
+            post_opmsg(ccli,
+                       build_opmsg_frame("insert", "documents", [doc],
+                                         request_id=400 + i, checksum=True),
+                       f"opcc-hot-{i}")
+        ccli.json_call("POST", "/api/v1/compact", {})
+
+        slow.join(timeout=120)
+        check(not slow.is_alive() and slow.error is None,
+              "slow OP_MSG export drained without error", slow.error)
+        got = bytes(slow.body)
+        check(got == expected,
+              "pinned OP_MSG export body byte-identical to v0 snapshot "
+              "despite concurrent OP_MSG write/delete/compact",
+              f"got {len(got)} expected {len(expected)}")
+
+        deadline = time.time() + 10
+        while time.time() < deadline and ccli.stats()["pinned_exports"] > 0:
+            time.sleep(0.1)
+        stt = ccli.stats()
+        check(stt["pinned_exports"] == 0, "OP_MSG export pin released",
+              stt["pinned_exports"])
+        st, comp, _ = ccli.json_call("POST", "/api/v1/compact", {})
+        check(st == 200, "final drain compaction after OP_MSG slow export")
+        stt = ccli.stats()
+        budget = int(stt["live_bytes"] * 1.2 + 2 * 1024 * 1024)
+        check(stt["volume_bytes"] <= budget,
+              f"OP_MSG workload post-drain volume {stt['volume_bytes']} <= "
+              f"1.2*live({stt['live_bytes']})+2MiB={budget}",
+              {"volume": stt["volume_bytes"], "live": stt["live_bytes"]})
+        st, cur, _ = get_opmsg(ccli)
+        cf = walk_opmsg_frames(cur)
+        cur_ids = {decode_document(d)["_id"]
+                   for _i, docs in cf[0]["sequences"] for d in docs}
+        check({f"opcc-{i:03d}" for i in range(12)} <= cur_ids,
+              "current OP_MSG export contains concurrent writes")
+        check("opseed-00" not in cur_ids and "opbig" not in cur_ids,
+              "concurrent whole-deletes reflected in current export")
+        check("opseed-01" in cur_ids and "ophot-1" in cur_ids,
+              "undeleted seed/hot docs survive compaction", sorted(cur_ids)[:8])
+        # The 1.5 MiB blob was deleted; hot blobs keep their latest write
+        # (ophot-1 is last written at i=7 with byte 7).
+        _, hot, _ = ccli.raw("GET", "/api/v1/documents/ophot-1")
+        hd = decode_document(hot)
+        check(bytes(hd["blob"].data) == bytes([7 & 0xFF]) * 4096,
+              "hot binary latest version survives compaction byte-identical")
+    finally:
+        stop_inproc(cstore, chttpd)
+
+    # ---- 10.6 SIGKILL restart: OP_MSG deletes stay deleted, versions grow
+    rdir = tmp / "store-opmsg-restart"
+    port = free_port()
+    proc, log = start_subproc(rdir, port)
+    rcli = Client(port)
+    try:
+        docs = [encode_document([("_id", "rst-op-1"), ("v", Int32(1))]),
+                encode_document([("_id", "rst-op-2"), ("v", Int64(2))])]
+        st, r, _ = post_opmsg(rcli,
+                              build_opmsg_frame("insert", "documents", docs,
+                                                request_id=1, checksum=True),
+                              "rop-ins")
+        check(st == 200 and r["version"] == 1,
+              "restart-store OP_MSG insert v1", (st, r))
+        st, r, _ = post_opmsg(rcli,
+                              build_opmsg_frame("delete", "deletes",
+                                                 [delete_descriptor("rst-op-1")],
+                                                 request_id=2, checksum=True),
+                              "rop-del")
+        check(st == 200 and r["version"] == 2 and r["deleted_ids"] == ["rst-op-1"],
+              "restart-store OP_MSG whole-delete v2", (st, r))
+        stt = rcli.stats()
+        check(stt["version"] == 2 and stt["documents"] == 1,
+              "pre-kill OP_MSG stats", stt)
+
+        kill_hard(proc)
+        proc, log = start_subproc(rdir, port)
+        rcli = Client(port)
+        stt = rcli.stats()
+        check(stt["version"] == 2 and stt["documents"] == 1,
+              "after SIGKILL: version 2 and one live doc recovered", stt)
+        st, _d, _ = rcli.raw("GET", "/api/v1/documents/rst-op-1")
+        check(st == 404, "whole-deleted _id does not resurrect after kill -9")
+        st, got, _ = rcli.raw("GET", "/api/v1/documents/rst-op-2")
+        check(st == 200 and decode_document(got)["v"] == Int64(2),
+              "surviving OP_MSG document intact after restart")
+        st, rep, _ = post_opmsg(rcli,
+                                build_opmsg_frame("delete", "deletes",
+                                                  [delete_descriptor("rst-op-1")],
+                                                  request_id=2, checksum=True),
+                                "rop-del")
+        check(st == 200 and rep["version"] == 2 and rep["idempotent"] is True,
+              "old OP_MSG delete receipt replays to v2 after restart", rep)
+        st, r, _ = post_opmsg(rcli,
+                              build_opmsg_frame("insert", "documents",
+                                                 [encode_document([("_id", "rst-op-3")])],
+                                                 request_id=3, checksum=True),
+                              "rop-new")
+        check(st == 200 and r["version"] == 3,
+              "OP_MSG version counter continues at v3 after restart", (st, r))
+
+        kill_hard(proc)
+        proc, log = start_subproc(rdir, port)
+        rcli = Client(port)
+        stt = rcli.stats()
+        check(stt["version"] == 3 and stt["documents"] == 2,
+              "second restart: v3 with two live docs", stt)
+        st, _d, _ = rcli.raw("GET", "/api/v1/documents/rst-op-1")
+        check(st == 404, "delete durable across a second SIGKILL/restart")
+        log_text = (rdir / "server.log").read_text(errors="replace")
+        check("Traceback (most recent call last)" not in log_text,
+              "OP_MSG restart server log has no tracebacks")
+    finally:
+        kill_hard(proc)
+        log.close()
+
+    # ---- 10.7 every shipped GOOD opmsg sample replays over HTTP in the
+    #      documented logical order and converges to the expected live set -
+    sdir = tmp / "store-opmsg-samples"
+    sstore, shttpd, scli = start_inproc(str(sdir), compact_every=1000)
+    try:
+        order = [
+            "opmsg/good_insert_crc.opmsg",
+            "opmsg/good_delete_crc.opmsg",
+            "opmsg/good_delete_qshape_crc.opmsg",
+            "opmsg/good_insert_nocrc.opmsg",
+            "opmsg/good_mixed_concat.opmsg",
+        ]
+        expected_versions = 0
+        for rel in order:
+            data = (SAMPLES / rel).read_bytes()
+            st, r, _ = post_opmsg(scli, data,
+                                  ticket="sample-replay-" + Path(rel).stem)
+            expected_versions += 1
+            check(st == 200 and r.get("version") == expected_versions
+                  and r.get("kind") == "opmsg",
+                  f"shipped good sample {Path(rel).name} accepted as "
+                  f"v{expected_versions}", (st, r))
+        stt = scli.stats()
+        check(stt["version"] == 5 and stt["documents"] == 4,
+              "sample story ends with 4 live docs "
+              "(opmsg-* all deleted; opmsg-b1/b2; mix-2/mix-3)", stt)
+        st, full, hdrs = get_opmsg(scli)
+        check(st == 200 and hdrs.get("x-opmsg-frames") == "1",
+              "sample-store full OP_MSG export OK", hdrs)
+        sf = walk_opmsg_frames(full)
+        ids = sorted(decode_document(d)["_id"]
+                     for _i, docs in sf[0]["sequences"] for d in docs)
+        check(ids == ["mix-2", "mix-3", "opmsg-b1", "opmsg-b2"],
+              "shipped-sample replay terminal id set sorted", ids)
+        # The mixed concat's intra-batch delete of mix-1 is durable state.
+        st, _d, _ = scli.raw("GET", "/api/v1/documents/mix-1")
+        check(st == 404, "mix-1 deleted inside the concatenated sample batch")
+        st, mix2, _ = scli.raw("GET", "/api/v1/documents/mix-2")
+        check(st == 200 and decode_document(mix2)["stage"] == "keep",
+              "mix-2 survived with original bytes/fields")
+    finally:
+        stop_inproc(sstore, shttpd)
+
+
 def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="bson-selftest-"))
     print(f"selftest workdir: {tmp}")
     print(f"repo root: {REPO_ROOT}")
-    try:
-        phase_functional(tmp)
-        phase_malformed(tmp)
-        phase_batch_and_delete(tmp)
-        phase_roundtrip(tmp)
-        phase_concurrency_compaction(tmp)
-        phase_disk_garbage(tmp)
-        phase_restart_durability(tmp)
-        phase_memory(tmp)
-        phase_aliases_samples(tmp)
-    except Exception:  # noqa: BLE001
-        import traceback
-        traceback.print_exc()
-        FAILURES.append("uncaught exception in test phase")
+    phases = [
+        phase_functional,
+        phase_malformed,
+        phase_batch_and_delete,
+        phase_roundtrip,
+        phase_concurrency_compaction,
+        phase_disk_garbage,
+        phase_restart_durability,
+        phase_memory,
+        phase_aliases_samples,
+        phase_opmsg,
+    ]
+    for phase in phases:
+        try:
+            phase(tmp)
+        except Exception:  # noqa: BLE001 - report and continue other phases
+            import traceback
+            traceback.print_exc()
+            FAILURES.append(f"uncaught exception in phase {phase.__name__}")
 
     print("\n" + "#" * 70)
     print(f"CHECKS: {CHECKS}  FAILURES: {len(FAILURES)}")

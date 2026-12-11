@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-10T20:46:40Z",
+  "generated_at": "2026-12-11T07:11:13Z",
   "bson_spec": "BSON 1.1",
   "generator": "tools/make_samples.py",
   "limits": {
@@ -14,6 +14,335 @@
     "int32(0x10)",
     "int64(0x12)"
   ],
+  "opmsg": {
+    "opcode": 2013,
+    "flags_accepted": "0x00000000 (no checksum) or 0x00000001 (CRC-32C over all bytes except trailer)",
+    "good": [
+      {
+        "file": "opmsg/good_delete_crc.opmsg",
+        "bytes": 111,
+        "actual": {
+          "ok": true,
+          "frames": [
+            {
+              "index": 0,
+              "length": 111,
+              "flags": 1,
+              "checksum": true,
+              "command": "delete",
+              "collection": "archive",
+              "write_ids": [],
+              "delete_ids": [
+                "opmsg-001",
+                "opmsg-002"
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "file": "opmsg/good_delete_qshape_crc.opmsg",
+        "bytes": 106,
+        "actual": {
+          "ok": true,
+          "frames": [
+            {
+              "index": 0,
+              "length": 106,
+              "flags": 1,
+              "checksum": true,
+              "command": "delete",
+              "collection": "archive",
+              "write_ids": [],
+              "delete_ids": [
+                "opmsg-003"
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "file": "opmsg/good_insert_crc.opmsg",
+        "bytes": 415,
+        "actual": {
+          "ok": true,
+          "frames": [
+            {
+              "index": 0,
+              "length": 415,
+              "flags": 1,
+              "checksum": true,
+              "command": "insert",
+              "collection": "archive",
+              "write_ids": [
+                "opmsg-001",
+                "opmsg-002",
+                "opmsg-003"
+              ],
+              "delete_ids": []
+            }
+          ]
+        }
+      },
+      {
+        "file": "opmsg/good_insert_nocrc.opmsg",
+        "bytes": 146,
+        "actual": {
+          "ok": true,
+          "frames": [
+            {
+              "index": 0,
+              "length": 146,
+              "flags": 0,
+              "checksum": false,
+              "command": "insert",
+              "collection": "archive",
+              "write_ids": [
+                "opmsg-b1",
+                "opmsg-b2"
+              ],
+              "delete_ids": []
+            }
+          ]
+        }
+      },
+      {
+        "file": "opmsg/good_mixed_concat.opmsg",
+        "bytes": 318,
+        "actual": {
+          "ok": true,
+          "frames": [
+            {
+              "index": 0,
+              "length": 134,
+              "flags": 0,
+              "checksum": false,
+              "command": "insert",
+              "collection": "archive",
+              "write_ids": [
+                "mix-1",
+                "mix-2"
+              ],
+              "delete_ids": []
+            },
+            {
+              "index": 1,
+              "length": 83,
+              "flags": 1,
+              "checksum": true,
+              "command": "delete",
+              "collection": "archive",
+              "write_ids": [],
+              "delete_ids": [
+                "mix-1"
+              ]
+            },
+            {
+              "index": 2,
+              "length": 101,
+              "flags": 1,
+              "checksum": true,
+              "command": "insert",
+              "collection": "archive",
+              "write_ids": [
+                "mix-3"
+              ],
+              "delete_ids": []
+            }
+          ]
+        }
+      }
+    ],
+    "malformed": [
+      {
+        "file": "opmsg/malformed/bad_checksum.opmsg",
+        "bytes": 92,
+        "actual": {
+          "ok": false,
+          "code": "opmsg_bad_checksum",
+          "frame": 0,
+          "offset": 88,
+          "reason": "CRC-32C mismatch in frame 0: computed 0x34462f0f, trailer 0xcb462f0f"
+        }
+      },
+      {
+        "file": "opmsg/malformed/bad_flags.opmsg",
+        "bytes": 84,
+        "actual": {
+          "ok": false,
+          "code": "opmsg_bad_flags",
+          "frame": 0,
+          "offset": 16,
+          "reason": "unsupported OP_MSG flag bits 0x00000002: this endpoint accepts only checksumPresent (bit 0); moreToCome/exhaust/unknown bits are not allowed"
+        }
+      },
+      {
+        "file": "opmsg/malformed/bad_length_exceeds.opmsg",
+        "bytes": 20,
+        "actual": {
+          "ok": false,
+          "code": "opmsg_bad_length",
+          "frame": 0,
+          "offset": 0,
+          "reason": "messageLength 2147483647 at offset 0 exceeds the 20 bytes remaining in the concatenated body"
+        }
+      },
+      {
+        "file": "opmsg/malformed/bad_length_small.opmsg",
+        "bytes": 16,
+        "actual": {
+          "ok": false,
+          "code": "opmsg_bad_length",
+          "frame": 0,
+          "offset": 0,
+          "reason": "messageLength 19 is smaller than the 20-byte header+flags prefix"
+        }
+      },
+      {
+        "file": "opmsg/malformed/bad_opcode.opmsg",
+        "bytes": 84,
+        "actual": {
+          "ok": false,
+          "code": "opmsg_bad_opcode",
+          "frame": 0,
+          "offset": 12,
+          "reason": "opCode must be 2013 (OP_MSG), got 9999"
+        }
+      },
+      {
+        "file": "opmsg/malformed/bad_section_type.opmsg",
+        "bytes": 42,
+        "actual": {
+          "ok": false,
+          "code": "opmsg_bad_section_type",
+          "frame": 0,
+          "offset": 20,
+          "reason": "unsupported OP_MSG section payloadType 0x09 (only 0 body and 1 document sequence are accepted)"
+        }
+      },
+      {
+        "file": "opmsg/malformed/bad_sequence_size.opmsg",
+        "bytes": 55,
+        "actual": {
+          "ok": false,
+          "code": "opmsg_bad_sequence",
+          "frame": 0,
+          "offset": 21,
+          "reason": "document-sequence size 9999 at offset 21 runs past the frame sections"
+        }
+      },
+      {
+        "file": "opmsg/malformed/delete_empty_id.opmsg",
+        "bytes": 78,
+        "actual": {
+          "ok": false,
+          "code": "empty_id",
+          "frame": 0,
+          "offset": 72,
+          "reason": "top-level _id must be a non-empty string"
+        }
+      },
+      {
+        "file": "opmsg/malformed/delete_missing_id.opmsg",
+        "bytes": 81,
+        "actual": {
+          "ok": false,
+          "code": "opmsg_bad_delete_target",
+          "frame": 0,
+          "offset": 59,
+          "reason": "delete descriptor must carry a non-empty string _id either at top level or inside q"
+        }
+      },
+      {
+        "file": "opmsg/malformed/empty.opmsg",
+        "bytes": 0,
+        "actual": {
+          "ok": false,
+          "code": "empty_opmsg_stream",
+          "frame": 0,
+          "offset": 0,
+          "reason": "empty OP_MSG stream: expected at least one 2013 frame"
+        }
+      },
+      {
+        "file": "opmsg/malformed/empty_sequence.opmsg",
+        "bytes": 33,
+        "actual": {
+          "ok": false,
+          "code": "opmsg_empty_sequence",
+          "frame": 0,
+          "offset": 21,
+          "reason": "payload-type-1 sequence 'deletes' is empty: each /opmsg frame must carry at least one document"
+        }
+      },
+      {
+        "file": "opmsg/malformed/inner_bad_utf8.opmsg",
+        "bytes": 80,
+        "actual": {
+          "ok": false,
+          "code": "bad_utf8",
+          "frame": 0,
+          "offset": 66,
+          "reason": "invalid UTF-8 in field key at byte offset 66: invalid start byte"
+        }
+      },
+      {
+        "file": "opmsg/malformed/inner_unsupported_type.opmsg",
+        "bytes": 81,
+        "actual": {
+          "ok": false,
+          "code": "unsupported_type",
+          "frame": 0,
+          "offset": 65,
+          "reason": "unsupported BSON element type 0x01 (double) at offset 65; allowed: string(0x02), document(0x03), binary(0x05), boolean(0x08), int32(0x10), int64(0x12)"
+        }
+      },
+      {
+        "file": "opmsg/malformed/missing_command.opmsg",
+        "bytes": 56,
+        "actual": {
+          "ok": false,
+          "code": "opmsg_missing_command_section",
+          "frame": 0,
+          "offset": 0,
+          "reason": "frame has no payload-type-0 command section"
+        }
+      },
+      {
+        "file": "opmsg/malformed/second_frame_bad_flags.opmsg",
+        "bytes": 172,
+        "actual": {
+          "ok": false,
+          "code": "opmsg_bad_flags",
+          "frame": 1,
+          "offset": 104,
+          "reason": "unsupported OP_MSG flag bits 0x00000002: this endpoint accepts only checksumPresent (bit 0); moreToCome/exhaust/unknown bits are not allowed"
+        }
+      },
+      {
+        "file": "opmsg/malformed/truncated_header.opmsg",
+        "bytes": 2,
+        "actual": {
+          "ok": false,
+          "code": "opmsg_bad_header",
+          "frame": 0,
+          "offset": 0,
+          "reason": "truncated OP_MSG header at body offset 0: need 16 bytes, got 2"
+        }
+      },
+      {
+        "file": "opmsg/malformed/wrong_identifier.opmsg",
+        "bytes": 79,
+        "actual": {
+          "ok": false,
+          "code": "opmsg_section_mismatch",
+          "frame": 0,
+          "offset": 47,
+          "reason": "insert command must be paired with a 'documents' sequence, got 'docs' at offset 47"
+        }
+      }
+    ]
+  },
   "valid": [
     {
       "file": "nested_valid.bson",

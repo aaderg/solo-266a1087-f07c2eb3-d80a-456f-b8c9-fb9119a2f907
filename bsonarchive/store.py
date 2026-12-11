@@ -40,6 +40,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 from .bson import BSONError, DocRecord, delete_dot_path
+from .opmsg import OpmsgFrame, OpmsgDoc
 
 
 def now_iso() -> str:
@@ -167,6 +168,25 @@ class Snapshot:
         self.close()
 
 
+@dataclass
+class OpmsgExport:
+    """A locked ``GET /opmsg`` export plan.
+
+    ``snap`` pins every data file referenced by the locked current index.
+    For a full export ``inserts`` is the whole sorted live index and
+    ``deletes`` is empty.  For a ``since`` change feed ``inserts`` holds
+    the currently-alive ids touched after ``since`` (with their locked
+    locations) and ``deletes`` holds the touched ids whose final state is
+    absent (whole-document deleted).
+    """
+
+    snap: Snapshot
+    since: int | None
+    version: int
+    inserts: list[tuple[str, Loc]]
+    deletes: list[str]
+
+
 _V_RE = re.compile(r"v(\d{10})\.json$")
 _C_RE = re.compile(r"c(\d{10})\.json$")
 _VDATA_RE = re.compile(r"v\d{10}\.bson$")
@@ -187,7 +207,9 @@ class Store:
         self.tmp_dir = os.path.join(self.data_dir, "tmp")
 
         self.lock = threading.RLock()
-        self._compact_lock = threading.Lock()
+        # RLock so compact_and_gc() can call gc_obsolete() on the same
+        # thread while the cycle holds the serialization lock.
+        self._compact_lock = threading.RLock()
         self.pins = PinRegistry()
 
         # Logical state.
@@ -295,6 +317,10 @@ class Store:
                 for e in manifest.get("entries", []):
                     self.idx[e["_id"]] = Loc(
                         e["file"], int(e["offset"]), int(e["length"]))
+                # Whole-document deletions (OP_MSG delete frames) are
+                # persisted as tombstone id lists and must survive restart.
+                for doc_id in manifest.get("deleted", []):
+                    self.idx.pop(doc_id, None)
 
         if self.commits:
             self.version = max(self.commits)
@@ -591,6 +617,206 @@ class Store:
                 raise StoreError(500, "storage_error",
                                  f"delete commit failed: {exc}") from exc
 
+    def commit_opmsg(
+        self, ticket: str, sha256: str, spool_path: str,
+        frames: list[OpmsgFrame],
+    ) -> tuple[dict[str, Any], str]:
+        """Publish a validated concatenated OP_MSG batch as ONE version.
+
+        All frames in the body already passed wire + inner-BSON validation.
+        Frame order defines the net effect: insert documents overwrite by
+        ``_id`` (last occurrence wins, including across frames) and delete
+        targets remove whole documents (a later insert can resurrect an id
+        deleted earlier in the same batch).  Only the final winning write
+        bytes are copied from the request spool into the new immutable
+        segment; final delete ids are persisted as a tombstone list in the
+        version manifest.  Returns ``(manifest, outcome)`` like the other
+        commit methods; on ``created`` the caller-owned spool stays valid
+        until the caller unlinks it.
+        """
+        with self.lock:
+            existing = self.receipts.get(ticket)
+            if existing is not None:
+                if (existing.get("body_sha256") == sha256
+                        and existing.get("kind") == "opmsg"):
+                    return existing, "replay"
+                return existing, "conflict"
+
+            # Net plan across every frame, in wire order.
+            winners: dict[str, OpmsgDoc] = {}
+            deleted: set[str] = set()
+            insert_occurrences = 0
+            delete_occurrences = 0
+            frame_summaries: list[dict[str, Any]] = []
+            insert_frames = delete_frames = 0
+            for frame in frames:
+                if frame.command == "insert":
+                    insert_frames += 1
+                    insert_occurrences += len(frame.writes)
+                    for doc in frame.writes:
+                        winners[doc.id] = doc
+                        deleted.discard(doc.id)
+                    frame_summaries.append({
+                        "frame": frame.index, "command": "insert",
+                        "request_id": frame.request_id,
+                        "documents": len(frame.writes),
+                        "ids": [d.id for d in frame.writes],
+                        "checksum": frame.has_checksum,
+                    })
+                else:
+                    delete_frames += 1
+                    delete_occurrences += len(frame.delete_ids)
+                    for doc_id in frame.delete_ids:
+                        deleted.add(doc_id)
+                        winners.pop(doc_id, None)
+                    frame_summaries.append({
+                        "frame": frame.index, "command": "delete",
+                        "request_id": frame.request_id,
+                        "deletes": len(frame.delete_ids),
+                        "ids": list(frame.delete_ids),
+                        "checksum": frame.has_checksum,
+                    })
+
+            n = self.version + 1
+            rel = f"segments/v{n:010d}.bson"
+            final = self._path(rel)
+            staging_rel = f"tmp/opmsg-{uuid.uuid4().hex}.bson"
+            staging = self._path(staging_rel)
+            os.makedirs(self.segments_dir, exist_ok=True)
+            os.makedirs(self.tmp_dir, exist_ok=True)
+
+            entries: list[dict[str, Any]] = []
+            try:
+                with open(staging, "wb") as out, \
+                        open(spool_path, "rb") as src:
+                    # Sorted layout keeps the new delta segment tidy; the
+                    # export path sorts anyway.  Copy byte ranges in fixed
+                    # chunks so a large batch never enters memory.
+                    for doc_id in sorted(winners):
+                        doc = winners[doc_id]
+                        src.seek(doc.offset)
+                        off = out.tell()
+                        remaining = doc.length
+                        while remaining > 0:
+                            block = src.read(min(65536, remaining))
+                            if not block:
+                                raise StoreError(
+                                    500, "segment_truncated",
+                                    f"OP_MSG spool range for {doc_id!r} "
+                                    f"@{doc.offset}+{doc.length} is short")
+                            out.write(block)
+                            remaining -= len(block)
+                        entries.append({
+                            "_id": doc_id, "file": rel,
+                            "offset": off, "length": doc.length,
+                        })
+                with open(staging, "rb+") as fh:
+                    fh.flush()
+                    os.fsync(fh.fileno())
+
+                os.replace(staging, final)
+                fsync_file(final)
+                fsync_dir(self.segments_dir)
+
+                manifest = {
+                    "version": n,
+                    "request_id": ticket,
+                    "kind": "opmsg",
+                    "body_sha256": sha256,
+                    "created_at": now_iso(),
+                    "entries": entries,
+                    "deleted": sorted(deleted),
+                    "result": {
+                        "frames": len(frames),
+                        "insert_frames": insert_frames,
+                        "delete_frames": delete_frames,
+                        "documents_in_batch": insert_occurrences,
+                        "distinct_ids": len(winners),
+                        "deletes_in_batch": delete_occurrences,
+                        "deleted_count": len(deleted),
+                        "deleted_ids": sorted(deleted),
+                        "frames_detail": frame_summaries,
+                    },
+                }
+                self._write_json_atomic("meta", f"v{n:010d}.json", manifest)
+
+                for e in entries:
+                    self.idx[e["_id"]] = Loc(
+                        e["file"], int(e["offset"]), int(e["length"]))
+                for doc_id in deleted:
+                    self.idx.pop(doc_id, None)
+                self.version = n
+                self.commits[n] = manifest
+                self.receipts[ticket] = manifest
+                self._after_commit_locked(n)
+                self._invalidate_volume()
+                return manifest, "created"
+            except StoreError:
+                self._unlink_quiet(staging)
+                raise
+            except OSError as exc:
+                self._unlink_quiet(staging)
+                raise StoreError(500, "storage_error",
+                                 f"opmsg commit failed: {exc}") from exc
+
+    def acquire_opmsg_export(self, since: int | None) -> OpmsgExport:
+        """Lock the current version and plan a checksummed OP_MSG export.
+
+        ``since is None`` -> full snapshot of every live document sorted by
+        ``_id``.  Otherwise ``0 <= since < current`` and the response carries
+        the terminal state of every id touched by versions ``(since, V]``:
+        alive ids as insert frames, final-deleted ids as delete frames.
+        A ``since`` at or before the latest compaction boundary is 409
+        (its delta data was reclaimed); a bad range is a 400.
+        """
+        with self.lock:
+            current = self.version
+            if since is not None:
+                if since < 0:
+                    raise StoreError(400, "bad_since",
+                                     "since must be a non-negative integer",
+                                     since=since)
+                if since >= current:
+                    raise StoreError(
+                        400, "bad_since",
+                        f"since={since} must be smaller than the locked "
+                        f"current version {current}",
+                        since=since, current_version=current)
+                if self.compact_version > since:
+                    raise StoreError(
+                        409, "version_unavailable",
+                        f"since={since} predates the compaction boundary "
+                        f"v{self.compact_version}; old delta segments were "
+                        "reclaimed. Omit since for a full export or use a "
+                        f"since >= {self.compact_version}",
+                        since=since,
+                        compacted_version=self.compact_version)
+
+            items = sorted(self.idx.items(), key=lambda kv: kv[0])
+            snap = Snapshot(current, items, self.pins)
+            self.pins.acquire(snap._files)
+            with self.pins._lock:
+                self.pins.snapshots += 1
+
+            if since is None:
+                return OpmsgExport(snap=snap, since=None, version=current,
+                                  inserts=items, deletes=[])
+
+            touched: set[str] = set()
+            for n in range(since + 1, current + 1):
+                commit = self.commits.get(n)
+                if commit is None:
+                    continue
+                touched.update(e["_id"] for e in commit.get("entries", []))
+                touched.update(commit.get("deleted", []))
+            alive = dict(items)
+            inserts = [(doc_id, alive[doc_id])
+                       for doc_id in sorted(touched) if doc_id in alive]
+            deletes = sorted(doc_id for doc_id in touched
+                              if doc_id not in alive)
+            return OpmsgExport(snap=snap, since=since, version=current,
+                              inserts=inserts, deletes=deletes)
+
     @staticmethod
     def _unlink_quiet(path: str) -> None:
         try:
@@ -661,9 +887,12 @@ class Store:
         state = dict(self.compact_base)
         for n in sorted(self.commits):
             if self.compact_version < n <= target:
-                for e in self.commits[n].get("entries", []):
+                commit = self.commits[n]
+                for e in commit.get("entries", []):
                     state[e["_id"]] = Loc(
                         e["file"], int(e["offset"]), int(e["length"]))
+                for doc_id in commit.get("deleted", []):
+                    state.pop(doc_id, None)
         return state
 
     def get_document(self, doc_id: str) -> tuple[bytes, int] | None:
@@ -767,6 +996,8 @@ class Store:
                 for e in commit.get("entries", []):
                     new_idx[e["_id"]] = Loc(
                         e["file"], int(e["offset"]), int(e["length"]))
+                for doc_id in commit.get("deleted", []):
+                    new_idx.pop(doc_id, None)
 
             self.idx = new_idx
             self.compact_gen = gen
@@ -788,52 +1019,63 @@ class Store:
         }
 
     def gc_obsolete(self) -> list[str]:
-        """Delete data files no longer reachable from the index and unpinned."""
-        with self.lock:
-            referenced = {loc.file for loc in self.idx.values()}
-        pinned = self.pins.pinned_files()
-        keep = referenced | pinned
+        """Delete data files no longer reachable from the index and unpinned.
+
+        The reconciliation is serialized against compaction cycles via
+        ``_compact_lock`` (an ``RLock`` so the GC inside
+        :meth:`compact_and_gc` re-enters) and the reachability decision is
+        made while holding the state lock.  Without both, a maintenance GC
+        could snapshot the index before a compaction switches to a freshly
+        renamed compact file -- or a commit could publish a new segment --
+        and then unlink the very file the index now points at.
+        """
         removed: list[str] = []
+        with self._compact_lock:
+            with self.lock:
+                referenced = {loc.file for loc in self.idx.values()}
+                pinned = self.pins.pinned_files()
+                keep = referenced | pinned
 
-        for subdir, pattern in (("segments", _VDATA_RE),
-                                ("compact", _CDATA_RE)):
-            directory = os.path.join(self.data_dir, subdir)
-            if not os.path.isdir(directory):
-                continue
-            for name in os.listdir(directory):
-                if not pattern.search(name):
-                    continue
-                rel = f"{subdir}/{name}"
-                if rel in keep:
-                    continue
+                for subdir, pattern in (("segments", _VDATA_RE),
+                                        ("compact", _CDATA_RE)):
+                    directory = os.path.join(self.data_dir, subdir)
+                    if not os.path.isdir(directory):
+                        continue
+                    for name in os.listdir(directory):
+                        if not pattern.search(name):
+                            continue
+                        rel = f"{subdir}/{name}"
+                        if rel in keep:
+                            continue
+                        try:
+                            os.unlink(os.path.join(directory, name))
+                            removed.append(rel)
+                        except FileNotFoundError:
+                            continue
+                        except OSError:
+                            continue
+
+                # Reap crash leftovers in tmp (never touch files that are
+                # actively being written by another thread; our own staging
+                # names are unique and short-lived, so stale tmp files are
+                # safe to remove).
                 try:
-                    os.unlink(os.path.join(directory, name))
-                    removed.append(rel)
+                    for name in os.listdir(self.tmp_dir):
+                        if name.startswith("."):
+                            continue
+                        path = os.path.join(self.tmp_dir, name)
+                        try:
+                            age = time.time() - os.path.getmtime(path)
+                        except OSError:
+                            continue
+                        if age > 300:  # only old leftovers
+                            try:
+                                os.unlink(path)
+                                removed.append(f"tmp/{name}")
+                            except OSError:
+                                pass
                 except FileNotFoundError:
-                    continue
-                except OSError:
-                    continue
-
-        # Reap crash leftovers in tmp (never touch files that are actively
-        # being written by another thread; our own staging names are unique
-        # and short-lived, so stale tmp files are safe to remove).
-        try:
-            for name in os.listdir(self.tmp_dir):
-                if name.startswith("."):
-                    continue
-                path = os.path.join(self.tmp_dir, name)
-                try:
-                    age = time.time() - os.path.getmtime(path)
-                except OSError:
-                    continue
-                if age > 300:  # only old leftovers
-                    try:
-                        os.unlink(path)
-                        removed.append(f"tmp/{name}")
-                    except OSError:
-                        pass
-        except FileNotFoundError:
-            pass
+                    pass
 
         if removed:
             self._invalidate_volume()
